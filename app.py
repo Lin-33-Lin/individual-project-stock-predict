@@ -2,14 +2,28 @@
 
 运行：streamlit run app.py
 四个页签对应开题报告的四大块：问答（3.1/3.4）、知识库（F1/第5章）、评估看板（第4章）、说明。
+
+本版改动：
+1. 回答依据支持「片段内关键词高亮」+「查看原文对应位置」（PDF 页渲染 + 黄框定位）；
+2. 侧边栏接口设置上移到 get_generator() 之前，填了 API Key 立即生效；
+3. 项目说明中的知识库来源文案改为实际情况。
+需要额外安装：pip install pymupdf
 """
+
 
 from __future__ import annotations
 
+import html as _html
+import re
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+
+try:
+    import fitz  # PyMuPDF，用于渲染 PDF 原文页
+except ImportError:  # 没装也不影响主流程，只是没有原文页定位
+    fitz = None
 
 from src import charts
 from src.config import EVAL_DIR, KNOW_DIR, Settings, ensure_dirs, load_settings
@@ -42,6 +56,84 @@ GEN_LABELS = {
     "云端 API（OpenAI 兼容）": "api",
 }
 GEN_REVERSE = {v: k for k, v in GEN_LABELS.items()}
+
+
+# ---------------------------------------------------------------- 原文定位工具
+_SPLIT_RE = re.compile(r"[，。、；：？！\s（）()《》“”\"'·,.;:?!\[\]/]+")
+
+
+def _terms(question: str, section: str = "") -> list[str]:
+    """从问题和引用小节标题里挑关键词（短词更容易在 PDF 里搜到）"""
+    out: list[str] = []
+    if section and 2 <= len(section) <= 15:
+        out.append(section)
+    for w in _SPLIT_RE.split(f"{question} {section}"):
+        w = w.strip()
+        if 2 <= len(w) <= 15:
+            out.append(w)
+    seen, uniq = set(), []
+    for t in out:
+        if t not in seen:
+            seen.add(t)
+            uniq.append(t)
+    return uniq[:8]
+
+
+def _mark_html(text: str, terms: list[str]) -> str:
+    """第 2 级：片段内关键词标黄"""
+    safe = _html.escape(text)
+    for t in sorted(terms, key=len, reverse=True):
+        et = _html.escape(t)
+        if et and et in safe:
+            safe = safe.replace(et, f"<mark>{et}</mark>")
+    return safe.replace("\n", "<br>")
+
+
+def _highlight_pdf(pdf_path: Path, terms: list[str], dpi: int = 110):
+    """第 3 级：找到命中页，渲染成图并画黄框"""
+    doc = fitz.open(pdf_path)
+    page_no = None
+    for pno in range(doc.page_count):
+        page = doc[pno]
+        for t in terms:
+            variants = [t]
+            if len(t) > 6:
+                variants.append(t[:6])
+            if len(t) > 4:
+                variants.append(t[:4])
+            if any(len(v) >= 2 and page.search_for(v) for v in variants):
+                page_no = pno
+                break
+        if page_no is not None:
+            break
+
+    if page_no is None:
+        doc.close()
+        return None, None, 0
+
+    page = doc[page_no]
+    hits = 0
+    for t in terms:
+        variants = {t}
+        if len(t) > 6:
+            variants.add(t[:6])
+        if len(t) > 4:
+            variants.add(t[:4])
+        for v in variants:
+            if len(v) < 2:
+                continue
+            for rect in page.search_for(v):
+                page.draw_rect(
+                    rect,
+                    color=(1, 0.75, 0),
+                    fill=(1, 0.95, 0.4),
+                    fill_opacity=0.45,
+                    width=0,
+                )
+                hits += 1
+    png = page.get_pixmap(dpi=dpi).tobytes("png")
+    doc.close()
+    return png, page_no, hits
 
 
 # ---------------------------------------------------------------- 会话状态
@@ -130,6 +222,7 @@ with st.sidebar:
     st.title("🎓 校园 FAQ 助手")
     st.caption("基于 RAG · 回答带出处 · 未知即拒答")
 
+    # ---- 1. 检索参数
     with st.expander("⚙️ 检索与生成参数", expanded=True):
         S.gen_backend = GEN_LABELS[
             st.selectbox(
@@ -144,6 +237,42 @@ with st.sidebar:
         )
         S.cosine_weight = st.slider("语义权重（余弦占比）", 0.20, 0.95, float(S.cosine_weight), 0.05)
 
+    # ---- 2. 接口设置（必须放在 get_generator() 之前，否则填了 Key 不生效）
+    with st.expander("🔌 云端 API / Ollama 设置", expanded=True):
+        st.caption("用云端模型就填前两项和 Key；只在本地跑 Ollama 就填后两项。")
+        S.api_base = st.text_input(
+            "API Base",
+            S.api_base,
+            placeholder="例：https://api.deepseek.com/v1",
+            help="填到 /v1 结尾，不要带 /chat/completions。",
+        )
+        S.api_model = st.text_input(
+            "模型名",
+            S.api_model,
+            placeholder="例：deepseek-chat / qwen-plus / gpt-4o-mini",
+        )
+        S.api_key = st.text_input(
+            "API Key",
+            S.api_key,
+            type="password",
+            placeholder="sk-...",
+            help="只保存在当前会话内存里，刷新页面需要重新填。",
+        )
+        if S.api_key and S.api_base and S.api_model:
+            st.success("云端 API 已填写")
+        elif S.api_key:
+            st.warning("填了 Key，但 API Base 或模型名还空着")
+        else:
+            st.info("未填 API Key：走检索直出或本地 Ollama")
+
+        st.markdown("---")
+        S.ollama_url = st.text_input("Ollama 地址", S.ollama_url)
+        S.ollama_model = st.text_input("Ollama 模型", S.ollama_model)
+        if st.button("测试 Ollama 连接", width="stretch"):
+            ok = ollama_available(S.ollama_url)
+            st.write("✅ 可连接" if ok else "❌ 连接失败（本地未启动 Ollama 时属正常）")
+
+    # ---- 3. 生成器状态（位置必须在接口设置之后）
     gen = get_generator()
     if gen.name == "extractive":
         st.info("当前为**检索直出**模式：不调用大模型，答案直接摘自知识库原文。")
@@ -153,6 +282,7 @@ with st.sidebar:
         st.success(f"云端 API 模式 · {S.api_model}")
     st.caption("「自动」= 有 API Key 用 API，否则检索直出；本地大模型请在下方显式选择。")
 
+    # ---- 4. 知识库状态
     kb = get_kb()
     stats = kb.stats()
     st.divider()
@@ -168,18 +298,7 @@ with st.sidebar:
         refresh_index("索引已重建")
         st.rerun()
 
-    st.divider()
-    with st.expander("🔌 接口设置（可选）"):
-        S.api_base = st.text_input("API Base", S.api_base)
-        S.api_model = st.text_input("模型名", S.api_model)
-        S.api_key = st.text_input("API Key", S.api_key, type="password")
-        S.ollama_url = st.text_input("Ollama 地址", S.ollama_url)
-        S.ollama_model = st.text_input("Ollama 模型", S.ollama_model)
-        if st.button("测试 Ollama 连接", width="stretch"):
-            ok = ollama_available(S.ollama_url)
-            st.write("✅ 可连接" if ok else "❌ 连接失败（本地未启动 Ollama 时属正常）")
-
-    st.caption("⚠️ 示例知识库仅为演示数据，请替换为本校公开文件。")
+    st.caption("⚠️ 知识库文件来自西财官网公开发布，仅课程项目演示。")
 
 
 # ---------------------------------------------------------------- 问答交互
@@ -191,6 +310,37 @@ def _feedback(msg: dict, value: int) -> None:
         st.toast(f"反馈写入失败：{exc}")
 
 
+def _render_pdf_lookup(msg: dict, cite: dict, idx: int) -> None:
+    """第 3 级：点按钮 → 渲染原文页，命中文字画黄框"""
+    doc_name = str(cite.get("doc", ""))
+    if not doc_name.lower().endswith(".pdf"):
+        return
+    pdf_path = KNOW_DIR / doc_name
+    if not pdf_path.exists():
+        st.caption(f"原文文件不在 `data/knowledge/`：{doc_name}")
+        return
+    if fitz is None:
+        st.caption("未安装 pymupdf，无法渲染原文页（pip install pymupdf）")
+        return
+
+    log_id = msg.get("log_id", "none")
+    btn_key = f"pdfbtn_{log_id}_{idx}"
+    state_key = f"pdfview_{log_id}_{idx}"
+
+    if st.button("🔍 查看原文对应位置", key=btn_key):
+        st.session_state[state_key] = True
+
+    if st.session_state.get(state_key):
+        terms = _terms(msg.get("question", ""), str(cite.get("section", "")))
+        with st.spinner("在原文里定位…"):
+            png, page_no, hits = _highlight_pdf(pdf_path, terms)
+        if png:
+            tip = f"，黄框 {hits} 处命中" if hits else ""
+            st.image(png, caption=f"{doc_name} · 第 {page_no + 1} 页{tip}")
+        else:
+            st.info("这页没定位到关键词，可能是扫描版 PDF（没有文字层），只能用上面的片段对照。")
+
+
 def render_assistant(msg: dict) -> None:
     st.markdown(msg["answer"])
     if msg.get("warning"):
@@ -198,15 +348,26 @@ def render_assistant(msg: dict) -> None:
 
     cites = msg.get("citations") or []
     if cites:
-        with st.expander(f"📎 来源引用（{len(cites)} 条）"):
+        with st.expander(f"📎 来源引用（{len(cites)} 条）", expanded=False):
             for i, c in enumerate(cites, 1):
                 st.markdown(f"**[{i}] 《{c['doc']}》 · {c['section']}**")
                 st.progress(
                     max(0.0, min(float(c["score"]), 1.0)),
                     text=f"相关度 {c['score']:.2f}（余弦 {c['cosine']:.2f} / 词面 {c['overlap']:.2f}）",
                 )
+                # 第 2 级：片段内高亮关键词
+                terms = _terms(msg.get("question", ""), str(c.get("section", "")))
                 text = c["text"]
-                st.caption(text if len(text) <= 260 else text[:260] + "…")
+                if len(text) > 600:
+                    text = text[:600] + "…"
+                st.markdown(
+                    f"<div style='font-size:14px;line-height:1.8'>"
+                    f"{_mark_html(text, terms)}</div>",
+                    unsafe_allow_html=True,
+                )
+                # 第 3 级：原文页定位
+                _render_pdf_lookup(msg, c, i)
+                st.divider()
 
     st.caption(
         f"模式 {msg['mode']} · 耗时 {msg['latency']:.2f}s · "
@@ -239,6 +400,7 @@ def ask(question: str) -> None:
         st.session_state.messages.append(
             {
                 "role": "assistant",
+                "question": question,           # 供片段高亮和原文定位使用
                 "answer": "知识库还是空的：请先到「📚 知识库管理」上传校园文档，再回来提问。",
                 "citations": [], "mode": "empty", "latency": 0.0,
                 "best_score": 0.0, "refused": True, "warning": "", "log_id": "none",
@@ -264,6 +426,7 @@ def ask(question: str) -> None:
     st.session_state.messages.append(
         {
             "role": "assistant",
+            "question": question,           # 供片段高亮和原文定位使用
             "answer": ans.text,
             "citations": ans.citations,
             "mode": ans.mode,
@@ -517,7 +680,7 @@ with tab_about:
         """
 - **F1 知识库管理**：`📚 知识库管理` 页签，上传即解析切片入库，实时显示文档数/片段数/更新时间。
 - **F2 自然语言问答**：`💬 智能问答` 页签，自然语言直接问。
-- **F3 引用溯源**：每条回答下方可展开「来源引用」，给出文档名、小节标题、原文片段与相关度分数。
+- **F3 引用溯源**：每条回答下方可展开「来源引用」，给出文档名、小节标题、原文片段与相关度分数；片段内关键词自动高亮，PDF 来源可一键查看原文对应页并标出命中位置。
 - **F4 拒答机制**：相关度低于阈值即拒答，并给出知识库中相近的主题；不调用模型，从机制上杜绝编造。
 - **F5 反馈与日志**：👍/👎 回填 `data/logs/qa_log.csv`，评估看板汇总拒答率、耗时与反馈。
 """
@@ -542,11 +705,10 @@ Streamlit Community Cloud 是一个免费的 1 vCPU / 1GB 容器，装不动 Oll
     if gen.name == "extractive":
         st.info("当前运行的就是「检索直出」：答案逐句摘自知识库原文，不会出现幻觉。")
 
-    st.markdown("**关于示例数据**")
-    st.warning(
-        "`data/knowledge/` 下的 5 篇文档是**演示用虚构内容**，不代表任何高校的真实规定，"
-        "仅用于跑通流程与演示评估。答辩或上线前请替换为本校教务处、学工、后勤等部门公开发布的文件，"
-        "并保留来源与更新时间。"
+    st.markdown("**关于知识库文档**")
+    st.info(
+        "`data/knowledge/` 下的文档均来自西南财经大学教务处、学生工作部、资助管理中心"
+        "公开发布的文件，仅用于课程项目演示与流程验证；如原文有更新，以学校官网最新版本为准。"
     )
 
     st.markdown("**已知局限（写在报告里比藏起来更安全）**")
@@ -556,8 +718,9 @@ Streamlit Community Cloud 是一个免费的 1 vCPU / 1GB 容器，装不动 Oll
 2. 准确率是自动近似判定，不是人工标注，真实幻觉率需按 4.1 节方案由两名评估者裁定。
 3. 云端磁盘临时化：日志与上传文档在重新部署后丢失，需要持久化时应接对象存储或数据库。
 4. 系统只做信息查询，不办理业务，不查询个人数据（对应 6.3 节不做清单）。
+5. 原文页定位依赖 PDF 的文字层，扫描版 PDF（图片）无法定位，只能对照片段。
 """
     )
 
 st.divider()
-st.caption("数据分析与可视化 · 个人项目 ｜ 林雨格 42512063 ｜ 示例知识库仅供演示")
+st.caption("数据分析与可视化 · 个人项目 ｜ 林雨格 42512063 ｜ 知识库文件来自学校官网公开发布")
