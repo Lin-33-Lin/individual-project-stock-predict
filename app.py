@@ -9,7 +9,8 @@
 3. 新增「培养方案分析」页签：PDF 表格提取 → 清洗 → 统计 → 可视化；
 4. 培养方案 PDF 单独放 data/plans，不进问答索引（避免云端 1GB 内存被撑爆）；
 5. pymupdf 新旧两代 import 都兼容；
-6. 页签顺序：问答 / 培养方案分析 / 评估看板 / 知识库 / 说明。
+6. 页签顺序：问答 / 培养方案分析 / 评估看板 / 知识库 / 说明；
+7. 评估页的判定口径文字改为读取 src/evaluation.py 的真实阈值，阈值和是否校验来源文档都由代码决定，不再写死。
 需要额外安装：pip install pymupdf plotly
 """
 
@@ -34,7 +35,7 @@ except ImportError:
 
 from src import charts
 from src.config import EVAL_DIR, KNOW_DIR, Settings, ensure_dirs, load_settings
-from src.evaluation import SIM_THRESHOLD, radar_data, run_eval, summarize
+from src.evaluation import CHECK_DOC_HIT, SIM_THRESHOLD, radar_data, run_eval, summarize
 from src.kb import KnowledgeBase, files_signature
 from src.llm import ollama_available, resolve_generator
 from src.logstore import LOG_PATH, analyze_logs, append_log, load_logs, update_feedback
@@ -821,10 +822,17 @@ with tab_eval:
             file_name="eval_result.csv",
             mime="text/csv",
         )
-        st.caption(
-            f"判定口径：回答与参考答案字符相似度 ≥ {SIM_THRESHOLD:.0%} 且来源文档命中，"
-            f"才算答对（共 {sm['n_in_scope']} 条库内问题 / {sm['n_out_scope']} 条库外问题）。"
-        )
+        if CHECK_DOC_HIT:
+            cap_text = (
+                f"判定口径：回答与参考答案字符相似度 {SIM_THRESHOLD:.0%} 且来源文档命中，"
+                f"才算答对（共 {sm['n_in_scope']} 条库内问题 / {sm['n_out_scope']} 条库外问题）。"
+            )
+        else:
+            cap_text = (
+                f"判定口径：回答与参考答案字符相似度 {SIM_THRESHOLD:.0%}（本批次不校验来源文档命中），"
+                f"才算答对（共 {sm['n_in_scope']} 条库内问题 / {sm['n_out_scope']} 条库外问题）。"
+            )
+        st.caption(cap_text)
 
     st.divider()
     st.markdown("**在线问答日志**")
