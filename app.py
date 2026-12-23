@@ -1,13 +1,15 @@
 """校园 FAQ 智能问答小助手 · Streamlit 主程序
 
 运行：streamlit run app.py
-四个页签对应开题报告的四大块：问答（3.1/3.4）、知识库（F1/第5章）、评估看板（第4章）、说明。
+五个页签：问答（3.1/3.4）、知识库（F1/第5章）、培养方案分析（数据分析与可视化）、评估看板（第4章）、说明。
 
 本版改动：
 1. 回答依据支持「片段内关键词高亮」+「查看原文对应位置」（PDF 页渲染 + 黄框定位）；
 2. 侧边栏接口设置上移到 get_generator() 之前，填了 API Key 立即生效；
-3. 项目说明中的知识库来源文案改为实际情况。
-需要额外安装：pip install pymupdf
+3. 新增「培养方案分析」页签：PDF 表格提取 → 清洗 → 统计 → 可视化；
+4. 培养方案 PDF 单独放 data/plans，不进问答索引（避免云端 1GB 内存被撑爆）；
+5. pymupdf 新旧两代 import 都兼容。
+需要额外安装：pip install pymupdf plotly
 """
 
 
@@ -18,12 +20,16 @@ import re
 from pathlib import Path
 
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 
 try:
-    import fitz  # PyMuPDF，用于渲染 PDF 原文页
-except ImportError:  # 没装也不影响主流程，只是没有原文页定位
-    fitz = None
+    import pymupdf as fitz  # 新版 PyMuPDF（2.x）推荐写法
+except ImportError:
+    try:
+        import fitz  # 旧版 PyMuPDF（1.x）
+    except ImportError:  # 没装也不影响主流程，只是没有原文页定位和表格分析
+        fitz = None
 
 from src import charts
 from src.config import EVAL_DIR, KNOW_DIR, Settings, ensure_dirs, load_settings
@@ -42,11 +48,15 @@ st.set_page_config(
 
 ensure_dirs()
 
+# 培养方案单独目录：不进问答知识库、不参与向量索引，只在「培养方案分析」页签读取
+PLAN_DIR = KNOW_DIR.parent / "plans"
+PLAN_DIR.mkdir(parents=True, exist_ok=True)
+
 EXAMPLES = [
-    "每学期选课什么时候开始？",
-    "国家奖学金申请需要什么条件？",
-    "学生证丢了怎么补办？",
-    "宿舍水电费怎么充值？",
+    "考试不及格可以补考几次？",
+    "申请转专业需要满足什么条件？",
+    "国家助学金的申请条件是什么？",
+    "本科生每学期最多修多少学分？",
 ]
 
 GEN_LABELS = {
@@ -87,6 +97,15 @@ def _mark_html(text: str, terms: list[str]) -> str:
         if et and et in safe:
             safe = safe.replace(et, f"<mark>{et}</mark>")
     return safe.replace("\n", "<br>")
+
+
+def _pdf_path(doc_name: str) -> Path | None:
+    """知识库和培养方案两个目录都找一遍"""
+    for base in (KNOW_DIR, PLAN_DIR):
+        p = base / doc_name
+        if p.exists():
+            return p
+    return None
 
 
 def _highlight_pdf(pdf_path: Path, terms: list[str], dpi: int = 110):
@@ -134,6 +153,101 @@ def _highlight_pdf(pdf_path: Path, terms: list[str], dpi: int = 110):
     png = page.get_pixmap(dpi=dpi).tobytes("png")
     doc.close()
     return png, page_no, hits
+
+
+# ---------------------------------------------------------------- 培养方案：表格提取与清洗
+def list_pdfs(root: Path) -> list[Path]:
+    """递归列出目录下的 PDF（支持学院子文件夹）"""
+    if not root.exists():
+        return []
+    return sorted(root.rglob("*.pdf"))
+
+
+def extract_pdf_tables(pdf_path: Path) -> list[tuple[int, pd.DataFrame]]:
+    """从 PDF 提取所有表格，返回 [(页码, DataFrame)]"""
+    if fitz is None:
+        return []
+    out: list[tuple[int, pd.DataFrame]] = []
+    doc = fitz.open(pdf_path)
+    try:
+        for pno in range(doc.page_count):
+            try:
+                tabs = doc[pno].find_tables()
+            except Exception:
+                continue
+            for t in getattr(tabs, "tables", []):
+                try:
+                    df = t.to_pandas()
+                except Exception:
+                    continue
+                if df is not None and not df.empty:
+                    out.append((pno + 1, df))
+    finally:
+        doc.close()
+    return out
+
+
+def clean_table(df: pd.DataFrame) -> pd.DataFrame:
+    """基础清洗：去空行空列、压空白、规范缺失值"""
+    df = df.dropna(how="all").dropna(axis=1, how="all").copy()
+    df = df.apply(
+        lambda s: s.astype(str).str.replace(r"\s+", " ", regex=True).str.strip()
+    )
+    df = df.replace({"nan": "", "None": "", "—": "", "－": ""})
+    return df.reset_index(drop=True)
+
+
+def find_col(df: pd.DataFrame, keywords: tuple[str, ...]) -> str | None:
+    """按关键词模糊找列名"""
+    for c in df.columns:
+        name = str(c)
+        if any(k in name for k in keywords):
+            return c
+    return None
+
+
+@st.cache_data(show_spinner=False)
+def build_plan_summary(pdf_path_str: str) -> dict:
+    """提取一份培养方案的表格，并算出可用于对比的汇总指标（带缓存，避免反复解析）"""
+    pdf_path = Path(pdf_path_str)
+    tables = extract_pdf_tables(pdf_path)
+    rows, n_tables = [], len(tables)
+
+    for page_no, df in tables:
+        df = clean_table(df)
+        credit_col = find_col(df, ("学分", "學分", "Credit"))
+        kind_col = find_col(df, ("课程性质", "课程类别", "课程模块", "类型", "性质"))
+        name_col = find_col(df, ("课程名称", "课程名", "Name"))
+
+        df["_学分"] = pd.to_numeric(df[credit_col], errors="coerce") if credit_col else pd.NA
+        df["_课程"] = df[name_col] if name_col else df.iloc[:, 0].astype(str)
+        df["_类别"] = df[kind_col] if kind_col else "未分类"
+        df["_页"] = page_no
+        df["_文件"] = pdf_path.name
+        rows.append(df[["_文件", "_页", "_类别", "_课程", "_学分"]])
+
+    if not rows:
+        return {
+            "file": pdf_path.name, "tables": n_tables, "courses": 0,
+            "credits": 0.0, "detail": pd.DataFrame(), "categories": pd.DataFrame(),
+        }
+
+    detail = pd.concat(rows, ignore_index=True)
+    detail["_学分"] = pd.to_numeric(detail["_学分"], errors="coerce")
+    total_credit = float(detail["_学分"].sum(skipna=True) or 0.0)
+    cat = (
+        detail.dropna(subset=["_学分"])
+        .groupby("_类别", as_index=False)["_学分"].sum()
+        .rename(columns={"_类别": "课程类别", "_学分": "学分合计"})
+    )
+    return {
+        "file": pdf_path.name,
+        "tables": n_tables,
+        "courses": int(len(detail)),
+        "credits": total_credit,
+        "detail": detail,
+        "categories": cat,
+    }
 
 
 # ---------------------------------------------------------------- 会话状态
@@ -315,8 +429,8 @@ def _render_pdf_lookup(msg: dict, cite: dict, idx: int) -> None:
     doc_name = str(cite.get("doc", ""))
     if not doc_name.lower().endswith(".pdf"):
         return
-    pdf_path = KNOW_DIR / doc_name
-    if not pdf_path.exists():
+    pdf_path = _pdf_path(doc_name)
+    if pdf_path is None:
         st.caption(f"原文文件不在 `data/knowledge/`：{doc_name}")
         return
     if fitz is None:
@@ -441,8 +555,10 @@ def ask(question: str) -> None:
 
 
 # ---------------------------------------------------------------- 主界面
-tab_chat, tab_kb, tab_eval, tab_about = st.tabs(
-    ["💬 智能问答", "📚 知识库管理", "📊 评估看板", "ℹ️ 项目说明"]
+tab_chat, tab_plan, tab_eval, tab_kb, tab_about = st.tabs(
+    ["💬 智能问答", "📖 培养方案分析", "📊 评估看板", "📚 知识库管理", "ℹ️ 项目说明"]
+)
+
 )
 
 # ---- 页签 1：问答
@@ -532,7 +648,142 @@ with tab_kb:
         "云端实例的磁盘是临时的，重新部署会重置——请把知识库文件随仓库一起提交。"
     )
 
-# ---- 页签 3：评估看板
+# ---- 页签 3：培养方案分析（数据获取 → 清洗 → 统计 → 可视化）
+with tab_plan:
+    st.subheader("培养方案分析")
+    st.caption(
+        "从 `data/plans/` 里的培养方案 PDF 提取课程表格，完成数据清洗、统计与可视化。"
+        "这些 PDF 不进问答索引，避免占用云端内存。"
+    )
+
+    if fitz is None:
+        st.error("未安装 pymupdf，无法提取表格。先执行：pip install pymupdf")
+    else:
+        pdfs = list_pdfs(PLAN_DIR)
+
+        if not pdfs:
+            st.warning(
+                f"`data/plans/` 下还没找到 PDF。\n\n"
+                "把教务处下载的培养方案（解压后的 PDF）放进去，"
+                "文件名建议带专业和年级，例如「2025级-会计学专业培养方案.pdf」。"
+            )
+        else:
+            st.caption(f"共发现 {len(pdfs)} 份 PDF")
+            labels = {str(p.relative_to(PLAN_DIR)): p for p in pdfs}
+            picked = st.multiselect(
+                "选择要分析的专业培养方案（可多选做对比）",
+                list(labels.keys()),
+                default=list(labels.keys())[: min(3, len(labels))],
+            )
+
+            if st.button("▶️ 提取表格并分析", type="primary", disabled=not picked):
+                summaries = []
+                progress = st.progress(0.0, text="提取中…")
+                for i, name in enumerate(picked, 1):
+                    progress.progress(i / len(picked), text=f"[{i}/{len(picked)}] {Path(name).name}")
+                    with st.spinner(f"解析 {Path(name).name} …"):
+                        summaries.append(build_plan_summary(str(labels[name])))
+                progress.progress(1.0, text="提取完成")
+                st.session_state["plan_summaries"] = summaries
+
+            summaries = st.session_state.get("plan_summaries") or []
+            if summaries:
+                no_table = [s["file"] for s in summaries if s["tables"] == 0]
+                if no_table:
+                    st.warning(
+                        "以下文件没识别到表格（可能是扫描版或纯文本排版）："
+                        + "、".join(no_table)
+                        + "\n\n这类文件仍可被问答检索，但没有结构化数据可分析。"
+                    )
+
+                st.divider()
+                st.markdown("**① 提取结果概览**")
+                overview = pd.DataFrame(
+                    [
+                        {
+                            "文件": s["file"],
+                            "表格数": s["tables"],
+                            "课程行数": s["courses"],
+                            "学分合计": round(s["credits"], 1),
+                        }
+                        for s in summaries
+                    ]
+                )
+                st.dataframe(overview, width="stretch", hide_index=True)
+
+                st.markdown("**② 多专业学分对比**")
+                fig_bar = px.bar(
+                    overview,
+                    x="文件",
+                    y="学分合计",
+                    text="学分合计",
+                    title="各专业培养方案学分合计（从 PDF 表格自动汇总）",
+                )
+                fig_bar.update_layout(xaxis_tickangle=-20)
+                st.plotly_chart(fig_bar, width="stretch")
+
+                st.markdown("**③ 学分构成（按课程类别）**")
+                cat_list = [s["categories"] for s in summaries if not s["categories"].empty]
+                if cat_list:
+                    cat_all = pd.concat(cat_list, ignore_index=True)
+                    fig_pie = px.pie(
+                        cat_all,
+                        values="学分合计",
+                        names="课程类别",
+                        title="课程类别学分占比（多专业合并）",
+                        hole=0.35,
+                    )
+                    st.plotly_chart(fig_pie, width="stretch")
+                else:
+                    st.info("表格里没有识别到「学分」或「课程类别/性质」列，无法画构成图。可在下方明细里确认列名。")
+
+                st.markdown("**④ 学分分布**")
+                detail_list = [s["detail"] for s in summaries if not s["detail"].empty]
+                if detail_list:
+                    detail_all = pd.concat(detail_list, ignore_index=True)
+                    detail_all = detail_all.dropna(subset=["_学分"])
+                    if detail_all.empty:
+                        st.info("没有可用的学分数值。")
+                    else:
+                        fig_hist = px.histogram(
+                            detail_all,
+                            x="_学分",
+                            nbins=12,
+                            title="单门课程学分的分布",
+                            labels={"_学分": "学分"},
+                        )
+                        st.plotly_chart(fig_hist, width="stretch")
+
+                        st.markdown("**⑤ 清洗后的表格明细**")
+                        st.dataframe(
+                            detail_all.rename(
+                                columns={"_文件": "文件", "_页": "页码", "_类别": "课程类别",
+                                         "_课程": "课程", "_学分": "学分"}
+                            ),
+                            width="stretch",
+                            hide_index=True,
+                        )
+                        st.download_button(
+                            "⬇️ 下载清洗后的表格 CSV",
+                            data=detail_all.to_csv(index=False).encode("utf-8-sig"),
+                            file_name="plan_courses.csv",
+                            mime="text/csv",
+                        )
+
+                st.caption(
+                    "口径说明：学分合计为 PDF 表格中「学分」列求和，重复出现的合计行可能被重复计入，"
+                    "因此该值用于专业之间横向比较，不等同于官方毕业学分要求。"
+                )
+
+    st.divider()
+    st.markdown("**也可以在问答页提问**")
+    st.markdown(
+        "- 本科生每学期最多修多少学分？\n"
+        "- 转专业后已修学分怎么认定？\n"
+        "- 学业警示是多少学分？"
+    )
+
+# ---- 页签 4：评估看板
 with tab_eval:
     st.subheader("评估看板")
     st.caption(
@@ -659,7 +910,7 @@ with tab_eval:
             mime="text/csv",
         )
 
-# ---- 页签 4：说明
+# ---- 页签 5：说明
 with tab_about:
     st.subheader("这个系统是怎么跑起来的")
     st.markdown(
@@ -668,10 +919,23 @@ with tab_about:
 
 | 层 | 本仓库实现 | 说明 |
 | --- | --- | --- |
-| 展示层 | `app.py`（Streamlit） | 问答、知识库、评估看板三个页签 |
+| 展示层 | `app.py`（Streamlit） | 问答、知识库、培养方案分析、评估看板四个页签 |
 | 应用层 | `src/rag.py` | 检索 → 相似度闸门 → 生成 → 引用整理，即 3.4 节的问答链 |
 | 模型与检索层 | `src/embedder.py` / `src/llm.py` / `src/vectorstore.py` | 向量化、FAISS 检索、大模型推理，均可替换 |
-| 数据层 | `data/knowledge/` + `data/index/` | 源文档与向量索引缓存 |
+| 数据层 | `data/knowledge/` + `data/plans/` + `data/index/` | 制度文档、培养方案原始 PDF、向量索引缓存 |
+"""
+    )
+
+    st.markdown("**数据处理链路（对应数据分析与可视化课程）**")
+    st.markdown(
+        """
+| 环节 | 实现方式 | 产出 |
+| --- | --- | --- |
+| 数据获取 | pymupdf 解析 `data/plans/` 里的培养方案 PDF，用 `find_tables` 提取课程表格 | 原始表格 DataFrame |
+| 数据清洗 | 去空行空列、压缩空白、统一缺失值、学分列转数值 | 结构化明细表 |
+| 统计分析 | 按文件汇总学分、按课程类别分组求和、单门学分分布 | 汇总指标 |
+| 可视化 | plotly 柱状图（多专业对比）、饼图（学分构成）、直方图（学分分布） | 交互图表 |
+| 应用 | 明细 CSV 可下载；制度文档同时进入向量库供问答检索 | 数据 + 问答双通道 |
 """
     )
 
@@ -719,6 +983,7 @@ Streamlit Community Cloud 是一个免费的 1 vCPU / 1GB 容器，装不动 Oll
 3. 云端磁盘临时化：日志与上传文档在重新部署后丢失，需要持久化时应接对象存储或数据库。
 4. 系统只做信息查询，不办理业务，不查询个人数据（对应 6.3 节不做清单）。
 5. 原文页定位依赖 PDF 的文字层，扫描版 PDF（图片）无法定位，只能对照片段。
+6. 培养方案表格是从 PDF 版面自动识别的，复杂排版可能识别不全；汇总学分用于横向对比，不等同官方毕业学分要求。
 """
     )
 
