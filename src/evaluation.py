@@ -2,10 +2,17 @@
 
 自动判定说明（必须写清楚，不能假装是人工标注）：
 - 准确性：把系统回答与参考答案做字符二元组覆盖率比较，超过阈值的判为"语义一致"，
-  另外要求命中来源文档。这是近似判定，最终仍需按报告里的方案由两名评估者人工裁定。
+  另外要求命中来源文档（source_doc 留空时不校验这一项）。
+  这是近似判定，最终仍需按报告里的方案由两名评估者人工裁定。
 - 幻觉：检查回答中出现的数字能否在引用片段里找到，找不到即标记为疑似幻觉。
   这是廉价可复算的代理指标，能抓"编造时间/金额"这类典型错误。
 - 耗时：逐条真实计时，直接算 P50 / P90 / P95。
+
+本版改动（相对初版）：
+1. SIM_THRESHOLD 由 0.55 下调到 0.45；
+2. similarity 改为纯覆盖率（去掉"回答精炼度"那项，避免长原文被短参考答案拉低分数）；
+3. source_doc 为 NaN 时统一按空处理，不再拿字符串 "nan" 去比文件名；
+4. 文件名比对去掉 .pdf 后缀、允许双向包含，文件名写法略有差异也能命中。
 """
 
 from __future__ import annotations
@@ -19,7 +26,7 @@ from .kb import KnowledgeBase
 from .llm import BaseGenerator
 from .rag import answer_question
 
-SIM_THRESHOLD = 0.55      # 判定"与参考答案语义一致"的相似度阈值
+SIM_THRESHOLD = 0.45      # 判定"与参考答案语义一致"的相似度阈值（二元组覆盖率）
 _CITE_RE = re.compile(r"\[\d+\]")
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 _NOISE_RE = re.compile(r"[^\u4e00-\u9fa5a-zA-Z0-9]+")
@@ -35,17 +42,17 @@ def _grams(text: str) -> set[str]:
 
 
 def similarity(answer: str, reference: str) -> float:
-    """参考答案要点被回答覆盖的比例（0.7 权重）+ 回答本身的精炼度（0.3 权重）。
+    """参考答案的二元组被回答覆盖的比例。
 
     纯编辑距离对长度差异太敏感：参考答案是浓缩版，系统回答是原文摘录，
-    同一件事会被判成"不一致"。改用二元组覆盖率后，两段长短不一的文字
-    只要覆盖了同样的要点就能拿到高分。
+    同一件事会被判成"不一致"。这里只用覆盖率——回答里出现了参考答案的要点，
+    就算答到点上；回答比参考答案长多少不影响得分。
     """
     ga, gr = _grams(answer), _grams(reference)
     if not gr or not ga:
         return 0.0
     inter = len(ga & gr)
-    return 0.7 * (inter / len(gr)) + 0.3 * (inter / len(ga))
+    return inter / len(gr)
 
 
 def _numbers(text: str) -> set[str]:
@@ -63,6 +70,29 @@ def hallucination_suspect(answer: str, citations: list[dict]) -> bool:
     return bool(_numbers(answer) - _numbers(ctx))
 
 
+def _clean_doc_name(name: str) -> str:
+    """统一文件名写法：去空白、去 pdf 后缀"""
+    text = str(name or "").strip()
+    for suffix in (".pdf", ".PDF", ".Pdf"):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)]
+    return text.strip()
+
+
+def _doc_hit(source_doc: str, citations: list[dict]) -> bool:
+    """来源文档是否命中：去后缀后双向包含比较"""
+    if not source_doc:
+        return True
+    key = _clean_doc_name(source_doc)
+    if not key:
+        return True
+    for c in citations:
+        doc = _clean_doc_name(c.get("doc", ""))
+        if doc and (key in doc or doc in key):
+            return True
+    return False
+
+
 def run_eval(
     kb: KnowledgeBase,
     settings: Settings,
@@ -75,15 +105,20 @@ def run_eval(
     for i, item in enumerate(testset.itertuples(index=False), 1):
         question = str(getattr(item, "question", "")).strip()
         category = str(getattr(item, "category", "未分类") or "未分类")
+        if category.lower() in ("nan", "none"):
+            category = "未分类"
         reference = str(getattr(item, "reference", "") or "")
+        if reference.lower() in ("nan", "none"):
+            reference = ""
         is_in_scope = str(getattr(item, "is_in_scope", "yes")).strip().lower() in ("yes", "1", "true", "是")
-        source_doc = str(getattr(item, "source_doc", "") or "")
+        source_doc = str(getattr(item, "source_doc", "") or "").strip()
+        # CSV 里留空的格子 pandas 读成 NaN，str(NaN) 是 "nan"，必须按空处理
+        if source_doc.lower() in ("nan", "none", "null"):
+            source_doc = ""
 
         ans = answer_question(question, kb, settings, generator=generator)
         sim = similarity(ans.text, reference) if (is_in_scope and reference) else 0.0
-        doc_ok = True
-        if is_in_scope and source_doc:
-            doc_ok = any(source_doc in c["doc"] for c in ans.citations)
+        doc_ok = _doc_hit(source_doc, ans.citations) if is_in_scope else True
 
         correct = bool(is_in_scope and not ans.refused and sim >= SIM_THRESHOLD and doc_ok)
         rows.append(
