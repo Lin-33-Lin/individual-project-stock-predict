@@ -474,10 +474,13 @@ def render_assistant(msg: dict) -> None:
     if cites:
         with st.expander(f"📎 来源引用（{len(cites)} 条）", expanded=False):
             for i, c in enumerate(cites, 1):
-                st.markdown(f"**[{i}] 《{c['doc']}》 · {c['section']}**")
+                st.markdown(f"**[{i}] 《{c['doc']}》 · {c.get('section', '')}**")
+                _score = float(c.get("score", 0.0) or 0.0)
+                _cos = float(c.get("cosine", 0.0) or 0.0)
+                _ovl = float(c.get("overlap", 0.0) or 0.0)
                 st.progress(
-                    max(0.0, min(float(c["score"]), 1.0)),
-                    text=f"相关度 {c['score']:.2f}（余弦 {c['cosine']:.2f} / 词面 {c['overlap']:.2f}）",
+                    max(0.0, min(_score, 1.0)),
+                    text=f"相关度 {_score:.2f}（余弦 {_cos:.2f} / 词面 {_ovl:.2f}）",
                 )
                 # 第 2 级：片段内高亮关键词
                 terms = _terms(msg.get("question", ""), str(c.get("section", "")))

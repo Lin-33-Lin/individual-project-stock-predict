@@ -268,11 +268,14 @@ def _hint_sections(hits) -> str:
 
 
 def _as_citation(hit) -> dict:
+    """引用结构要带全 cosine/overlap：页面的引用条会展示这两项，缺了就是 KeyError。"""
     return {
         "doc": str(getattr(hit, "doc", "")),
         "section": _hit_section(hit),
         "text": _clean_text(_hit_text(hit)),
         "score": round(float(getattr(hit, "score", 0.0) or 0.0), 4),
+        "cosine": round(float(getattr(hit, "cosine", 0.0) or 0.0), 4),
+        "overlap": round(float(getattr(hit, "overlap", 0.0) or 0.0), 4),
     }
 
 
