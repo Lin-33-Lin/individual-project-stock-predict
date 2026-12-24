@@ -35,7 +35,15 @@ except ImportError:
 
 from src import charts
 from src.config import EVAL_DIR, KNOW_DIR, Settings, ensure_dirs, load_settings
-from src.evaluation import CHECK_DOC_HIT, SIM_THRESHOLD, radar_data, run_eval, summarize
+from src.evaluation import (
+    CHECK_DOC_HIT,
+    KEYWORD_HIT_MIN,
+    SIM_THRESHOLD,
+    TARGETS,
+    radar_data,
+    run_eval,
+    summarize,
+)
 from src.kb import KnowledgeBase, files_signature
 from src.llm import ollama_available, resolve_generator
 from src.logstore import LOG_PATH, analyze_logs, append_log, load_logs, update_feedback
@@ -781,14 +789,19 @@ with tab_eval:
         st.divider()
 
         m = st.columns(5)
-        m[0].metric("问答准确率", f"{sm['accuracy']:.1%}", "目标 ≥85%",
-                    delta_color="normal" if sm["accuracy"] >= 0.85 else "inverse")
-        m[1].metric("拒答准确率", f"{sm['refusal_accuracy']:.1%}", "目标 ≥80%",
-                    delta_color="normal" if sm["refusal_accuracy"] >= 0.80 else "inverse")
-        m[2].metric("P50 耗时", f"{sm['p50']:.2f}s", "目标 ≤10s",
-                    delta_color="normal" if sm["p50"] <= 10 else "inverse")
-        m[3].metric("疑似幻觉率", f"{sm['hallucination']:.1%}", "目标 ≤10%",
-                    delta_color="normal" if sm["hallucination"] <= 0.10 else "inverse")
+        # 目标线一律从 evaluation.TARGETS 取，页面不再出现写死的数字
+        acc_target = TARGETS["问答准确率"]
+        ref_target = TARGETS["拒答准确率"]
+        lat_target = TARGETS["回答耗时P50"]
+        hal_target = TARGETS["幻觉率"]
+        m[0].metric("问答准确率", f"{sm['accuracy']:.1%}", f"目标 ≥{acc_target:.0%}",
+                    delta_color="normal" if sm["accuracy"] >= acc_target else "inverse")
+        m[1].metric("拒答准确率", f"{sm['refusal_accuracy']:.1%}", f"目标 ≥{ref_target:.0%}",
+                    delta_color="normal" if sm["refusal_accuracy"] >= ref_target else "inverse")
+        m[2].metric("P50 耗时", f"{sm['p50']:.2f}s", f"目标 ≤{lat_target:.0f}s",
+                    delta_color="normal" if sm["p50"] <= lat_target else "inverse")
+        m[3].metric("疑似幻觉率", f"{sm['hallucination']:.1%}", f"目标 ≤{hal_target:.0%}",
+                    delta_color="normal" if sm["hallucination"] <= hal_target else "inverse")
         m[4].metric("误拒率（知识库内）", f"{sm['false_refusal']:.1%}", "越低越好",
                     delta_color="inverse")
 
@@ -824,15 +837,17 @@ with tab_eval:
         )
         if CHECK_DOC_HIT:
             cap_text = (
-                f"判定口径：回答与参考答案字符相似度 {SIM_THRESHOLD:.0%} 且来源文档命中，"
+                f"判定口径：回答命中要点关键词 {KEYWORD_HIT_MIN:.0%} 以上且来源文档命中，"
                 f"才算答对（共 {sm['n_in_scope']} 条库内问题 / {sm['n_out_scope']} 条库外问题）。"
             )
         else:
             cap_text = (
-                f"判定口径：回答与参考答案字符相似度 {SIM_THRESHOLD:.0%}（本批次不校验来源文档命中），"
-                f"才算答对（共 {sm['n_in_scope']} 条库内问题 / {sm['n_out_scope']} 条库外问题）。"
+                f"判定口径：回答命中要点关键词 {KEYWORD_HIT_MIN:.0%} 以上即算答对"
+                f"（本批次不校验来源文档命中；共 {sm['n_in_scope']} 条库内 / {sm['n_out_scope']} 条库外）。"
             )
         st.caption(cap_text)
+
+
 
     st.divider()
     st.markdown("**在线问答日志**")
